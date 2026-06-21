@@ -1,0 +1,52 @@
+# Standalone, secret-less service image (Python + uv) for Railway.
+#
+# Railway ignores Dockerfile build targets and builds only the LAST stage, so each
+# isolated service gets its own single-purpose Dockerfile rather than a --target into
+# a multi-stage build. Point the Railway service at this file with the per-service
+# variable:  RAILWAY_DOCKERFILE_PATH=Dockerfile.<service>
+#
+# Principle: keep the image secret-less. Copy ONLY what the service needs (never the
+# main DB config, keys, migrations, prompts) and read configuration from its own env.
+#
+# Fill the __PLACEHOLDERS__:
+#   __EXTRA__       optional-dependency extra to install (e.g. log-mcp). Drop the
+#                   `--extra __EXTRA__` flags if the service has no extra.
+#   __APP_MODULE__  python -m entrypoint module (e.g. keldova.log_mcp)
+
+FROM python:3.12-slim-bookworm AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    PATH="/opt/venv/bin:${PATH}"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libpq5 tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 app \
+ && useradd  --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
+
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
+WORKDIR /app
+
+# ---- dependencies (cached layer) ----
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project --no-dev --extra __EXTRA__
+
+# ---- app ----
+COPY src/ ./src/
+COPY README.md ./
+RUN uv sync --frozen --no-dev --extra __EXTRA__ \
+ && chown -R app:app /app /opt/venv
+
+USER app
+EXPOSE 8080
+ENV PORT=8080
+
+# Contract: the service must serve GET /health on $PORT and read only its own env.
+HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://localhost:8080/health || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "python", "-m", "__APP_MODULE__"]

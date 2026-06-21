@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# Standalone, secret-less service image (.NET) for Railway.
+#
+# Railway builds only the LAST stage, so each isolated service ships its own Dockerfile.
+# Point the Railway service at this file with:  RAILWAY_DOCKERFILE_PATH=Dockerfile.<service>
+#
+# Principle: secret-less image. Do NOT set the PHI/app connection string for this service;
+# it should read only its own configuration env.
+#
+# Fill the __PLACEHOLDERS__:
+#   __PROJECT_DIR__  path to the API project dir (e.g. src/SessionFit.Api)
+#   __PROJECT__      project/assembly name (e.g. SessionFit.Api)
+#   __ROLE_ENV__     optional env that selects a trimmed boot path (e.g. SESSIONFIT_ROLE)
+#
+# If the repo does NOT use central package management, delete the Directory.*.props COPY line.
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY Directory.Packages.props Directory.Build.props ./
+COPY __PROJECT_DIR__/__PROJECT__.csproj __PROJECT_DIR__/
+RUN dotnet restore __PROJECT_DIR__/__PROJECT__.csproj
+
+COPY src/ src/
+RUN dotnet publish __PROJECT_DIR__/__PROJECT__.csproj -c Release -o /app/publish --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /app/publish .
+
+EXPOSE 8080
+ENV ASPNETCORE_URLS=http://+:8080
+# Optional: select a trimmed, single-purpose boot path for this isolated service.
+# ENV __ROLE_ENV__=mcp
+
+HEALTHCHECK --interval=30s --timeout=3s CMD curl -f http://localhost:8080/health || exit 1
+USER $APP_UID
+ENTRYPOINT ["dotnet", "__PROJECT__.dll"]
